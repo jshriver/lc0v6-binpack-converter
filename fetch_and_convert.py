@@ -104,30 +104,100 @@ class ProgressReader:
         return data
 
 
-def download_and_extract(url: str, name: str, work_dir: Path) -> None:
-    """Stream a tarball into work_dir/name without saving the tarball.
+def aria2_download(url: str, tar_path: Path, connections: int) -> None:
+    """Download with several connections, as the server limits the speed of each one.
+
+    A failed download is kept, so that calling this again resumes it.
+    """
+    label = f"Downloading {tar_path.name} ({connections} connections)"
+    total = int(requests.head(url, headers=HEADERS, timeout=30).headers.get("Content-Length", -1))
+    if not Path(f"{tar_path}.aria2").exists():
+        tar_path.unlink(missing_ok=True)    # without its control file, gaps can't be told from data
+    begin = last = time.monotonic()
+    proc  = subprocess.Popen([
+        "aria2c", "--quiet", "--console-log-level=error", "--continue=true",
+        "--allow-overwrite=true", "--auto-file-renaming=false", "--file-allocation=none",
+        f"--split={connections}", f"--max-connection-per-server={connections}",
+        "--min-split-size=1M", "--max-tries=5", "--retry-wait=5", "--timeout=60",
+        f"--user-agent={HEADERS['User-Agent']}",
+        f"--dir={tar_path.parent}", f"--out={tar_path.name}", url,
+    ])
+    try:
+        while proc.poll() is None:
+            if stop_requested:
+                raise Interrupted
+            now = time.monotonic()
+            if now - last >= (0.5 if live_progress else 15) and tar_path.exists():
+                last = now
+                # The file has holes until every segment is done, so count what is on disk
+                stat = tar_path.stat()
+                done = stat.st_blocks * 512 if hasattr(stat, "st_blocks") else stat.st_size
+                pct  = f" {min(100.0, 100 * done / total):5.1f}%" if total > 0 else ""
+                print(f"\r⬇️  {label}{pct}" if live_progress else f"⬇️  {label}{pct}",
+                      end="" if live_progress else "\n", flush=True)
+            time.sleep(0.2)
+        if stop_requested:
+            raise Interrupted
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    if proc.returncode != 0:
+        raise OSError(f"aria2c exited with {proc.returncode}")
+    size = tar_path.stat().st_size
+    if total > 0 and size != total:
+        tar_path.unlink()
+        raise OSError(f"incomplete download: {size} of {total} bytes")
+    took = max(time.monotonic() - begin, 0.001)
+    print(f"{chr(13) if live_progress else ''}⚡ {tar_path.name}: {size / 1e6:.0f} MB in {took:.0f}s "
+          f"({size / 1e6 / took:.1f} MB/s)" + " " * 20, flush=True)
+
+
+def download_and_extract(url: str, name: str, work_dir: Path, connections: int = 1) -> None:
+    """Download a tarball into work_dir/name. With one connection it is
+    extracted as it arrives; with more, it is saved first and then deleted.
 
     Extracts to a .partial directory first, so an interrupted download is
     never mistaken for a complete one.
     """
-    label   = f"Downloading {name}.tar"
-    partial = work_dir / f"{name}.partial"
+    label    = f"Downloading {name}.tar"
+    partial  = work_dir / f"{name}.partial"
+    tar_path = work_dir / f"{name}.tar"
+    if connections > 1:
+        try:
+            aria2_download(url, tar_path, connections)
+        except Interrupted:
+            tar_path.unlink(missing_ok=True)
+            Path(f"{tar_path}.aria2").unlink(missing_ok=True)
+            raise
+        label = f"Extracting {name}.tar"
     if partial.exists():
         shutil.rmtree(partial)
     partial.mkdir()
+
+    def extract(raw, total: int):
+        reader = ProgressReader(raw, total, label)
+        with tarfile.open(fileobj=reader, mode="r|", bufsize=1 << 20) as tar:
+            for member in tar:
+                tar.extract(member, partial, filter="data")
+                tar.members.clear()  # don't accumulate headers in memory
+        while reader.read(1 << 20):  # drain; also detects truncation
+            pass
+        if total > 0 and reader.done != total:
+            raise OSError(f"incomplete download: {reader.done} of {total} bytes")
+
     try:
-        with requests.get(url, headers=HEADERS, stream=True, timeout=60) as resp:
-            resp.raise_for_status()
-            total  = int(resp.headers.get("Content-Length", -1))
-            reader = ProgressReader(resp.raw, total, label)
-            with tarfile.open(fileobj=reader, mode="r|", bufsize=1 << 20) as tar:
-                for member in tar:
-                    tar.extract(member, partial, filter="data")
-                    tar.members.clear()  # don't accumulate headers in memory
-            while reader.read(1 << 20):  # drain; also detects truncation
-                pass
-            if total > 0 and reader.done != total:
-                raise OSError(f"incomplete download: {reader.done} of {total} bytes")
+        if connections > 1:
+            with open(tar_path, "rb") as f:
+                extract(f, tar_path.stat().st_size)
+        else:
+            with requests.get(url, headers=HEADERS, stream=True, timeout=60) as resp:
+                resp.raise_for_status()
+                extract(resp.raw, int(resp.headers.get("Content-Length", -1)))
 
         # Antivirus may briefly hold new files open on Windows, blocking the rename
         for attempt in range(10):
@@ -143,6 +213,8 @@ def download_and_extract(url: str, name: str, work_dir: Path) -> None:
         raise
     finally:
         shutil.rmtree(partial, ignore_errors=True)
+        if connections > 1:
+            tar_path.unlink(missing_ok=True)
     print(f"\r✅ {label}" + " " * 10 if live_progress else f"✅ {label}", flush=True)
 
 
@@ -264,6 +336,9 @@ parser.add_argument("--hf-repo", metavar="USER/NAME",
                          "and a write token in HF_TOKEN)")
 parser.add_argument("--prefetch", action="store_true",
                     help="Download the next tarball while the current one converts")
+parser.add_argument("--connections", type=int, metavar="N", default=1, choices=range(1, 17),
+                    help="Download each tarball with N connections, 1 to 16 (default: 1). "
+                         "More than 1 needs aria2c")
 parser.add_argument("--max-hours", type=float, metavar="H",
                     help="Don't start a tarball that is unlikely to finish within H hours")
 parser.add_argument("--part", type=parse_part, metavar="K/N",
@@ -281,6 +356,10 @@ if not args.from_ts and not args.to_ts:
 
 if not PARSER_BIN.exists():
     print(f"❌ Parser binary not found: {PARSER_BIN}")
+    sys.exit(1)
+
+if args.connections > 1 and not shutil.which("aria2c"):
+    print("❌ --connections needs aria2c (apt install aria2)")
     sys.exit(1)
 
 WORK_DIR = Path(args.work_dir).expanduser().resolve()
@@ -370,6 +449,8 @@ print(f"📁 Work dir          : {WORK_DIR}")
 print(f"💾 Output dir        : {OUT_DIR}")
 if args.jobs:
     print(f"🧵 Worker threads    : {args.jobs}")
+if args.connections > 1:
+    print(f"⬇️  Connections       : {args.connections} per tarball")
 if args.syzygy_path:
     print(f"♟️  Syzygy path       : {args.syzygy_path}")
 if args.backpropagate_limit is not None:
@@ -426,7 +507,7 @@ def fetch(tarball: str) -> Path | None:
                 if int(head.headers.get("Content-Length", -1)) == 10240:
                     print(f"⏭️  {tarball} is empty (10240 bytes), skipping.")
                     return None
-                download_and_extract(url, name, WORK_DIR)
+                download_and_extract(url, name, WORK_DIR, args.connections)
                 break
             except (requests.RequestException, urllib3.exceptions.HTTPError,
                     tarfile.TarError, OSError) as e:

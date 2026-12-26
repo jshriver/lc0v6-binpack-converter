@@ -5,6 +5,7 @@ TO_TS     = "20250924-0317"
 PART      = "1/1"      # to run 4 notebooks at once, use "1/4", "2/4", "3/4" and "4/4"
 HF_REPO   = "jshriver/t80-binpacks-raw"
 MAX_HOURS = 11         # stop starting new tarballs in time for Kaggle's 12-hour cutoff
+CONNECTIONS = 4        # per download: the lc0 server limits each one to about 1.8 MB/s
 TABLES    = 540        # .rtbw files expected: 520 in jshriver/syzygy + 20 in jshriver/syzygy7p
 REPO_URL  = "https://github.com/jshriver/lc0v6-binpack-converter"
 
@@ -36,6 +37,7 @@ SRC, WORK, OUT = base / "converter", base / "lc0-work", Path("/kaggle/working")
 print(f"💾 {base}: {shutil.disk_usage(base).free/1e9:.0f} GB free, {os.cpu_count()} CPUs")
 shutil.rmtree(SRC, ignore_errors=True)
 sh(f"{sys.executable} -m pip install -q requests beautifulsoup4 huggingface_hub")
+sh("(apt-get update -qq && apt-get install -y -qq aria2) > /dev/null")
 sh("curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal")
 sh(f"git clone -q --depth 1 {REPO_URL} {SRC} && git -C {SRC} log --oneline -1")
 sh(". $HOME/.cargo/env && cargo build --release --locked", cwd=SRC)
@@ -47,6 +49,6 @@ code = subprocess.run([
     "--from", FROM_TS, "--to", TO_TS, "--part", PART,
     "--syzygy-path", ":".join(found), "--backpropagate",
     "--work-dir", str(WORK), "--out-dir", str(OUT),
-    "--hf-repo", HF_REPO, "--prefetch", "--max-hours", str(MAX_HOURS - (time.time() - began) / 3600),
+    "--hf-repo", HF_REPO, "--prefetch", "--connections", str(CONNECTIONS), "--max-hours", str(MAX_HOURS - (time.time() - began) / 3600),
 ], cwd=SRC).returncode
 assert code == 0, f"❌ fetch_and_convert.py exited with {code}, see the log above"
