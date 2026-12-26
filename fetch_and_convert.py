@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import os
 import re
 import shutil
 import signal
@@ -9,6 +10,7 @@ import sys
 import tarfile
 import textwrap
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -32,6 +34,8 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; lc0-fetcher/1.0)"}
 
 current_proc: subprocess.Popen | None = None
 stop_requested = False
+live_progress  = sys.stdout.isatty()   # spinner on a terminal, plain lines in a log
+start_time     = time.monotonic()
 
 ###############################################################################
 # Signal handling
@@ -89,11 +93,14 @@ class ProgressReader:
         data = self.raw.read(size)
         self.done += len(data)
         now = time.monotonic()
-        if now - self.last >= 0.15:
+        if now - self.last >= (0.15 if live_progress else 15):
             self.last = now
             self.frame = (self.frame + 1) % len(SPINNER_FRAMES)
             pct = f" {100 * self.done / self.total:5.1f}%" if self.total > 0 else ""
-            print(f"\r{SPINNER_FRAMES[self.frame]} {self.label}{pct}", end="", flush=True)
+            if live_progress:
+                print(f"\r{SPINNER_FRAMES[self.frame]} {self.label}{pct}", end="", flush=True)
+            else:
+                print(f"⬇️  {self.label}{pct}", flush=True)
         return data
 
 
@@ -132,11 +139,50 @@ def download_and_extract(url: str, name: str, work_dir: Path) -> None:
                     raise
                 time.sleep(1)
     except BaseException:
-        print(f"\r❌ {label}" + " " * 10)
+        print(f"\r❌ {label}" + " " * 10 if live_progress else f"❌ {label}", flush=True)
         raise
     finally:
         shutil.rmtree(partial, ignore_errors=True)
-    print(f"\r✅ {label}" + " " * 10)
+    print(f"\r✅ {label}" + " " * 10 if live_progress else f"✅ {label}", flush=True)
+
+
+class HubStore:
+    """Uploads finished binpacks to a Hugging Face dataset and deletes the local copy."""
+
+    def __init__(self, repo: str):
+        from huggingface_hub import HfApi   # only needed with --hf-repo
+
+        self.repo = repo
+        self.api  = HfApi(token=os.environ.get("HF_TOKEN"))
+        self.api.auth_check(repo, repo_type="dataset", write=True)
+        self.files = set(self.api.list_repo_files(repo, repo_type="dataset"))
+
+    def upload(self, path: Path) -> float:
+        """Returns the seconds taken. Raises if every attempt fails, keeping the file."""
+        begin = time.monotonic()
+        size  = path.stat().st_size
+        for attempt in range(1, 6):
+            try:
+                self.api.upload_file(path_or_fileobj=str(path), path_in_repo=path.name,
+                                     repo_id=self.repo, repo_type="dataset",
+                                     commit_message=f"Add {path.name}")
+                break
+            except Exception as e:
+                print(f"⚠️  Upload attempt {attempt}/5 of {path.name}: {type(e).__name__}: {e}", flush=True)
+                if attempt == 5:
+                    raise
+                time.sleep(15 * 2 ** (attempt - 1))
+        path.unlink()
+        took = time.monotonic() - begin
+        print(f"🤗 Uploaded {path.name}: {size / 1e6:.0f} MB in {took:.0f}s", flush=True)
+        return took
+
+
+def parse_part(text: str) -> tuple[int, int]:
+    m = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not m or not 1 <= int(m[1]) <= int(m[2]):
+        raise argparse.ArgumentTypeError("expected K/N with 1 <= K <= N, e.g. 1/4")
+    return int(m[1]), int(m[2])
 
 
 def timestamp_of(filename: str) -> str | None:
@@ -183,6 +229,13 @@ parser = argparse.ArgumentParser(
                 --from 20251106-1117 \\
                 --work-dir ~/lc0-work \\
                 --out-dir  /mnt/e/binpacks
+
+          Unattended, uploading each binpack to Hugging Face (reads HF_TOKEN).
+          Rerun the same command to continue where it stopped:
+            %(prog)s \\
+                --from 20251106-1117 \\
+                --hf-repo user/my-binpacks \\
+                --prefetch --max-hours 11
     """),
 )
 parser.add_argument("--from", dest="from_ts", metavar="TIMESTAMP",
@@ -205,6 +258,17 @@ parser.add_argument("--backpropagate", action="store_true",
                     help="Propagate first Syzygy hit backward to move 1 (requires --syzygy-path)")
 parser.add_argument("--backpropagate-limit", type=int, metavar="N",
                     help="Like --backpropagate but only patches N plies before the hit (implies --backpropagate)")
+parser.add_argument("--hf-repo", metavar="USER/NAME",
+                    help="Upload each binpack to this Hugging Face dataset, delete the local copy, "
+                         "and skip tarballs whose binpack is already there (needs huggingface_hub "
+                         "and a write token in HF_TOKEN)")
+parser.add_argument("--prefetch", action="store_true",
+                    help="Download the next tarball while the current one converts")
+parser.add_argument("--max-hours", type=float, metavar="H",
+                    help="Don't start a tarball that is unlikely to finish within H hours")
+parser.add_argument("--part", type=parse_part, metavar="K/N",
+                    help="Only process every Nth tarball starting at the Kth, to share a range "
+                         "between N machines, e.g. 1/4")
 args = parser.parse_args()
 
 if not args.from_ts and not args.to_ts:
@@ -289,6 +353,9 @@ if args.from_ts or args.to_ts:
     end   = timestamps.index(args.to_ts)   if args.to_ts   else len(tarballs) - 1
     tarballs = tarballs[start:end + 1]
 
+if args.part:
+    tarballs = tarballs[args.part[0] - 1::args.part[1]]
+
 ###############################################################################
 # Summary
 ###############################################################################
@@ -309,86 +376,228 @@ if args.backpropagate_limit is not None:
     print(f"⏪ Backprop limit    : {args.backpropagate_limit}")
 elif args.backpropagate:
     print(f"⏪ Backpropagate     : full")
+if args.part:
+    print(f"🧩 Part              : {args.part[0]} of {args.part[1]}")
+if args.max_hours:
+    print(f"⏰ Time limit        : {args.max_hours:.1f} h")
+
+hub = None
+if args.hf_repo:
+    try:
+        hub = HubStore(args.hf_repo)
+    except Exception as e:
+        print(f"\n❌ Can't write to {args.hf_repo}: {type(e).__name__}: {e}")
+        sys.exit(1)
+    selected = len(tarballs)
+    tarballs = [t for t in tarballs if t.removesuffix(".tar") + ".binpack" not in hub.files]
+    print(f"🤗 Hugging Face      : {args.hf_repo}")
+    print(f"⏭️  Already uploaded  : {selected - len(tarballs)}, leaving {len(tarballs)}")
+    if selected and not tarballs:
+        print("\n🎉 Everything in this range is already uploaded.")
+        sys.exit(0)
 
 if not tarballs:
     print("\n❌ Selected range contains no tarballs.")
     sys.exit(1)
 
 ###############################################################################
-# Main loop
+# Stages
 ###############################################################################
 
 parser_flags = build_parser_flags()
+timings: dict[str, list[float]] = {"download": [], "convert": [], "upload": []}
+failed: list[str] = []
 
-for tarball in tarballs:
 
-    if stop_requested:
-        print("\n🛑 Stopping due to interrupt.")
-        sys.exit(130)
-
+def fetch(tarball: str) -> Path | None:
+    """Download and extract. Returns None if there is nothing to convert."""
     name         = tarball.removesuffix(".tar")
     url          = f"{BASE_URL}{tarball}"
     extract_path = WORK_DIR / name
-    binpack_path = OUT_DIR / f"{name}.binpack"
 
-    banner(f"🚂 Processing {tarball}")
-
-    # Skip
-    if binpack_path.exists():
-        print("⏭️  Binpack already exists, skipping.")
-        continue
-
-    # Download + extract (streamed, no tarball saved to disk)
-    if not extract_path.exists():
-        # Check Content-Length to detect empty tarballs (10240 bytes) before downloading
-        head = requests.head(url, headers=HEADERS, timeout=30)
-        content_length = int(head.headers.get("Content-Length", -1))
-        if content_length == 10240:
-            print("⏭️  Tarball is empty (10240 bytes), skipping.")
-            continue
-
-        try:
-            download_and_extract(url, name, WORK_DIR)
-        except Interrupted:
-            print("🛑 Stopping due to interrupt.")
-            sys.exit(130)
-        except (requests.RequestException, urllib3.exceptions.HTTPError,
-                tarfile.TarError, OSError) as e:
-            print(f"❌ Download/extract failed: {type(e).__name__}: {e}")
-            sys.exit(1)
+    if extract_path.exists():
+        print(f"📂 {name} is already extracted.")
     else:
-        print("📂 Already extracted.")
+        begin = time.monotonic()
+        for attempt in range(1, 4):
+            try:
+                # Content-Length reveals empty tarballs (10240 bytes) before downloading
+                head = requests.head(url, headers=HEADERS, timeout=30)
+                if int(head.headers.get("Content-Length", -1)) == 10240:
+                    print(f"⏭️  {tarball} is empty (10240 bytes), skipping.")
+                    return None
+                download_and_extract(url, name, WORK_DIR)
+                break
+            except (requests.RequestException, urllib3.exceptions.HTTPError,
+                    tarfile.TarError, OSError) as e:
+                print(f"⚠️  Download attempt {attempt}/3 failed: {type(e).__name__}: {e}", flush=True)
+                if attempt == 3:
+                    raise
+                time.sleep(20 * attempt)
+        timings["download"].append(time.monotonic() - begin)
 
     # Verify the directory has .gz files before invoking the parser
-    gz_files = list(extract_path.glob("*.gz"))
-    if not gz_files:
-        print("⚠️  No .gz files found, nothing to parse.")
+    if not any(extract_path.glob("*.gz")):
+        print(f"⚠️  No .gz files in {tarball}, nothing to parse.")
         shutil.rmtree(extract_path, ignore_errors=True)
+        return None
+    return extract_path
+
+
+def convert(extract_path: Path, binpack_path: Path) -> int:
+    """Convert to a temporary name, so a killed run never leaves a truncated .binpack."""
+    begin   = time.monotonic()
+    partial = binpack_path.with_name(binpack_path.name + ".partial")
+    print(f"🧠 Parsing {sum(1 for _ in extract_path.glob('*.gz'))} files via -d flag...", flush=True)
+    ret = run([str(PARSER_BIN), *parser_flags, "-o", str(partial), "-d", str(extract_path)])
+    if ret == 0:
+        partial.replace(binpack_path)
+        timings["convert"].append(time.monotonic() - begin)
+    else:
+        partial.unlink(missing_ok=True)
+    return ret
+
+
+def out_of_time() -> bool:
+    if not args.max_hours:
+        return False
+    slowest = max(timings["convert"], default=0) + max(timings["upload"], default=0)
+    return time.monotonic() - start_time + 1.2 * slowest > args.max_hours * 3600
+
+
+def average(stage: str) -> float:
+    return sum(timings[stage]) / len(timings[stage]) if timings[stage] else 0.0
+
+###############################################################################
+# Main loop
+###############################################################################
+
+if args.prefetch:
+    live_progress = False   # a spinner would garble the converter's output
+
+fetcher  = ThreadPoolExecutor(1)
+uploader = ThreadPoolExecutor(1)
+upload   = None             # (tarball, future) of the upload in progress
+prefetched = {}             # tarball -> future of its download
+finished = 0
+failures_in_a_row = 0
+timed_out = False
+
+
+def finish_upload():
+    global upload
+    if upload:
+        tarball, future = upload
+        upload = None
+        try:
+            timings["upload"].append(future.result())
+        except Exception as e:
+            failed.append(tarball)
+            print(f"❌ Upload of {tarball} failed, binpack kept in {OUT_DIR}: {e}")
+
+
+def start_upload(tarball: str, path: Path):
+    global upload
+    if hub:
+        finish_upload()     # one at a time, so binpacks can't pile up on disk
+        upload = tarball, uploader.submit(hub.upload, path)
+
+
+for i, tarball in enumerate(tarballs):
+
+    if stop_requested:
+        break
+    if out_of_time():
+        timed_out = True
+        break
+
+    name         = tarball.removesuffix(".tar")
+    binpack_path = OUT_DIR / f"{name}.binpack"
+
+    banner(f"🚂 [{i + 1}/{len(tarballs)}] Processing {tarball}")
+
+    if binpack_path.exists():
+        print("⏭️  Binpack already exists, skipping conversion.")
+        start_upload(tarball, binpack_path)
         continue
 
-    print(f"🧠 Parsing {len(gz_files)} files via -d flag...")
+    try:
+        if args.prefetch:
+            waited = time.monotonic()
+            future = prefetched.pop(tarball, None) or fetcher.submit(fetch, tarball)
+            extract_path = future.result()
+            waited = time.monotonic() - waited
+            if waited > 1:
+                print(f"⏳ Waited {waited:.0f}s for the download")
+        else:
+            extract_path = fetch(tarball)
+        error = None
+    except Interrupted:
+        break
+    except Exception as e:
+        extract_path, error = None, f"download: {type(e).__name__}: {e}"
 
-    ret = run([
-        str(PARSER_BIN),
-        *parser_flags,
-        "-o", str(binpack_path),
-        "-d", str(extract_path),
-    ])
-    if ret != 0:
-        print(f"❌ Parser failed (exit {ret})")
-        sys.exit(ret)
+    # Line up the next download while this one converts
+    if args.prefetch and i + 1 < len(tarballs) and not stop_requested:
+        following = tarballs[i + 1]
+        if not (OUT_DIR / f"{following.removesuffix('.tar')}.binpack").exists():
+            prefetched[following] = fetcher.submit(fetch, following)
 
-    # Cleanup
-    print("🧹 Cleaning up...")
-    shutil.rmtree(extract_path, ignore_errors=True)
+    if extract_path:
+        ret = convert(extract_path, binpack_path)
+        if stop_requested:
+            break
+        if ret == 0:
+            print("🧹 Cleaning up...")
+            shutil.rmtree(extract_path, ignore_errors=True)
+            start_upload(tarball, binpack_path)
+            finished += 1
+            failures_in_a_row = 0
+            pace = (time.monotonic() - start_time) / finished
+            print(f"✅ Finished {tarball}: converted in {timings['convert'][-1]:.0f}s, "
+                  f"{pace / 60:.1f} min per tarball overall, "
+                  f"about {pace * (len(tarballs) - i - 1) / 3600:.1f} h of work left", flush=True)
+        else:
+            error = f"parser exit {ret}"
 
-    print(f"✅ Finished {tarball}")
+    if error:
+        print(f"❌ {tarball} failed ({error})", flush=True)
+        failed.append(tarball)
+        failures_in_a_row += 1
+        if failures_in_a_row == 3:
+            print("🛑 Three failures in a row, giving up.")
+            break
+
+# Don't sit through a prefetch that won't be used
+interrupted    = stop_requested
+stop_requested = True
+fetcher.shutdown(wait=True, cancel_futures=True)
+finish_upload()
 
 ###############################################################################
 # Done
 ###############################################################################
 
-banner("🎉🎉🎉 ALL DONE! 🎉🎉🎉")
-print("🧠 Parsing complete")
-print("📦 Binpacks generated")
+if interrupted:
+    print("\n🛑 Stopped by interrupt.")
+    sys.exit(130)
+
+if timed_out:
+    banner("⏰ Time limit reached, stopping cleanly")
+elif failed:
+    banner("⚠️  Finished with failures")
+else:
+    banner("🎉🎉🎉 ALL DONE! 🎉🎉🎉")
+
+print(f"📦 Binpacks generated : {finished} in {(time.monotonic() - start_time) / 3600:.2f} h")
+for stage, icon in (("download", "⬇️ "), ("convert", "🧠"), ("upload", "🤗")):
+    if timings[stage]:
+        print(f"{icon} Average {stage:<11}: {average(stage):.0f}s")
+if timed_out:
+    print("🔁 Run the same command again to continue")
+if failed:
+    print(f"❌ Failed ({len(failed)}), will be retried on the next run:")
+    for tarball in failed:
+        print(f"   {tarball}")
+    sys.exit(1)
 print("🧹 Workspace cleaned\n")
