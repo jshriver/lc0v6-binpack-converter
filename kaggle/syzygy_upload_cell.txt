@@ -1,0 +1,220 @@
+# ♟️ Syzygy WDL (3-4-5-6-man + selected 7-man) → Kaggle dataset
+# Works in batches: download → verify MD5 → upload → delete. The dataset is published once, at the end.
+DATASET = "jshriver/syzygy"   # created if missing, otherwise replaced by a new version
+PUBLIC  = True                # only used when the dataset is created
+SEVEN_MAN = ["KBPPvKBP", "KRPPvKRP", "KQPPvKQP", "KNPPvKPP", "KBPPvKPP",
+             "KPPPvKBP", "KRPPvKPP", "KPPPvKPP", "KBPPPvKB", "KRPPPvKR"]
+MIRROR    = "https://tablebase.lichess.ovh/tables/standard"
+CHECKSUMS = "https://syzygy-tables.info/checksums"
+BATCH_GB, LIMIT_GB = 32, 200
+PROGRESS_SECONDS = 15        # how often progress lines are printed
+
+import json, os, shutil, subprocess, sys, time
+from pathlib import Path
+import requests
+from kaggle_secrets import UserSecretsClient
+
+# 🔑 Log in first, so a bad key fails before any big download
+os.environ["TQDM_MININTERVAL"] = str(PROGRESS_SECONDS)   # upload progress bars
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "kaggle==2.2.6"], check=True)
+secrets = UserSecretsClient()
+os.environ.pop("KAGGLE_API_V1_TOKEN", None)   # use your credentials, not the notebook's own token
+os.environ["KAGGLE_USERNAME"] = secrets.get_secret("KAGGLE_USERNAME").strip()
+key = secrets.get_secret("KAGGLE_API_KEY").strip()
+os.environ["KAGGLE_API_TOKEN" if key.startswith("KGAT_") else "KAGGLE_KEY"] = key
+
+from kaggle.api.kaggle_api_extended import KaggleApi
+api = KaggleApi()
+api.authenticate()
+mine   = [d.ref for d in api.dataset_list(mine=True, search=DATASET.split("/")[1])]
+exists = DATASET in mine
+print(f"✅ Logged in. Will {'update' if exists else 'create'} {DATASET}")
+
+# 🧾 Published sizes and MD5s decide what gets downloaded
+def table(url):
+    for attempt in range(5):
+        try:
+            r = requests.get(url, timeout=60)
+            r.raise_for_status()
+            return {name: value for value, name in (line.split() for line in r.text.splitlines() if line.strip())}
+        except requests.RequestException as e:
+            print(f"⚠️ {url}: {e}")
+            time.sleep(10)
+    raise RuntimeError(f"❌ Could not fetch {url}")
+
+def men(file):
+    return len(file.split(".")[0]) - 1        # "KRPvKR.rtbw" -> 5
+
+def folder(file):
+    if men(file) == 7:
+        return "7/4v3_pawnful" if file.index("v") == 4 else "7/5v2_pawnful"
+    return "6-wdl" if men(file) == 6 else "3-4-5-wdl"
+
+md5, size = table(f"{CHECKSUMS}/md5"), table(f"{CHECKSUMS}/bytes.tsv")
+seven  = [f"{n}.rtbw" for n in SEVEN_MAN]
+small  = [f for f in size if f.endswith(".rtbw") and men(f) <= 6]
+wanted = {f: int(size[f]) for f in sorted(small, key=lambda f: (men(f), f)) + seven}
+total  = sum(wanted.values())
+assert len(small) == 510, f"❌ Expected 510 tables up to 6-man, got {len(small)}"
+print(f"🧾 {len(wanted)} files, {total/1e9:.1f} GB ({len(small)} up to 6-man, {len(seven)} 7-man)")
+assert total < LIMIT_GB * 1e9, "❌ Over the size limit"
+
+def remote_files():
+    files, token = {}, None
+    while True:
+        r = api.dataset_list_files(DATASET, page_token=token, page_size=200)
+        files.update({f.name: f.total_bytes for f in r.dataset_files})
+        token = r.next_page_token
+        if not token:
+            return files
+
+if exists:   # a new version replaces the old contents, so refuse if anything unrelated is in there
+    extra = set(remote_files()) - set(wanted) - {"stub"}
+    assert not extra, f"❌ {DATASET} already holds other files: {sorted(extra)[:5]}"
+
+if not shutil.which("aria2c"):
+    subprocess.run("apt-get -qq update && apt-get -qq install -y aria2", shell=True, check=True)
+
+base = max((Path(p) for p in ("/tmp", "/kaggle/tmp", "/kaggle/working") if Path(p).is_dir()),
+           key=lambda p: shutil.disk_usage(p).free)
+WORK = base / "syzygy_wdl"
+META = base / "syzygy_meta"
+shutil.rmtree(WORK, ignore_errors=True)       # leftovers from an earlier run of this cell
+WORK.mkdir()
+META.mkdir(exist_ok=True)
+free = shutil.disk_usage(WORK).free
+print(f"💾 {WORK}: {free/1e9:.0f} GB free, about {BATCH_GB + 2} GB needed at a time")
+assert free > (BATCH_GB + 2) * 1e9, "❌ Not enough disk space"
+
+def batches(files):
+    batch = []
+    for f in files:
+        if batch and sum(wanted[b] for b in batch) + wanted[f] > BATCH_GB * 1e9:
+            yield batch
+            batch = []
+        batch.append(f)
+    if batch:
+        yield batch
+
+def bar(done, whole, width=20):
+    n = int(width * min(done / whole, 1))
+    return "█" * n + "░" * (width - n)
+
+def human(b):
+    return f"{b/1e9:.2f} GB" if b >= 1e9 else f"{b/1e6:.1f} MB"
+
+class Progress:
+    """Prints a line for each finished file and each file still downloading."""
+    def __init__(self, files):
+        self.files, self.finished = files, set()
+        self.time, self.bytes = time.time(), self.scan()
+
+    def scan(self):
+        found = {}
+        for f in self.files:
+            try:
+                found[f] = min((WORK / f).stat().st_blocks * 512, wanted[f])
+            except FileNotFoundError:
+                pass
+        return found
+
+    def show(self):
+        now, current = time.time(), self.scan()
+        gap = max(now - self.time, 0.001)
+        speed = lambda f: max(current[f] - self.bytes.get(f, 0), 0) / gap
+        active = []
+        for f in current:
+            if f in self.finished:
+                continue
+            if (WORK / f).stat().st_size == wanted[f] and not (WORK / f"{f}.aria2").exists():
+                self.finished.add(f)
+                print(f"   ✔️ {f:<14} {human(wanted[f]):>9}  downloaded ({len(self.finished)}/{len(self.files)})")
+            else:
+                active.append(f)
+        for f in active:
+            print(f"   ⬇️ {f:<14} [{bar(current[f], wanted[f])}] {100*current[f]/wanted[f]:5.1f}%  "
+                  f"{human(current[f])} / {human(wanted[f])}  {speed(f)/1e6:.1f} MB/s")
+        need, have = sum(wanted[f] for f in self.files), sum(current.values())
+        rate = sum(speed(f) for f in current)
+        eta = f"{(need - have) / rate / 60:.0f} min" if rate else "?"
+        print(f"   📊 Batch {human(have)} / {human(need)}  {rate/1e6:.1f} MB/s  ETA {eta}", flush=True)
+        self.time, self.bytes = now, current
+
+# ⬇️ aria2c resumes after errors and verifies every MD5
+def download(files):
+    urls = META / "urls.txt"
+    urls.write_text("".join(f"{MIRROR}/{folder(f)}/{f}\n  out={f}\n  checksum=md5={md5[f]}\n" for f in files))
+    cmd = ["aria2c", f"--input-file={urls}", f"--dir={WORK}", "-j4", "-x4", "-s4", "-c",
+           "--check-integrity=true", "--file-allocation=none", "--auto-file-renaming=false",
+           "--max-tries=10", "--retry-wait=10", "--console-log-level=warn",
+           "--show-console-readout=false", "--summary-interval=0", "--download-result=hide"]
+    for attempt in range(1, 4):
+        start = last = time.time()
+        progress = Progress(files)
+        proc = subprocess.Popen(cmd)
+        while proc.poll() is None:
+            time.sleep(1)
+            if time.time() - last >= PROGRESS_SECONDS:
+                last = time.time()
+                progress.show()
+        progress.show()
+        if proc.returncode == 0 and all((WORK / f).stat().st_size == wanted[f] for f in files):
+            print(f"   ⬇️ Downloaded and verified in {(time.time()-start)/60:.1f} min", flush=True)
+            return
+        print(f"   ⚠️ Download attempt {attempt}/3 failed (aria2c exit {proc.returncode})", flush=True)
+    raise RuntimeError("❌ Download failed")
+
+# ⬆️ The Kaggle client normally wants every file on disk at once. This replaces its upload step
+#    with a batched one. Finished uploads are remembered, so a retry skips them.
+uploaded, t0 = {}, time.time()
+
+def batched_upload(request, resources, path, blob_type, context, quiet=False, *_):
+    for batch in batches([f for f in wanted if f not in uploaded]):
+        print(f"\n📦 {batch[0]} … {batch[-1]}: {len(batch)} files, {sum(wanted[f] for f in batch)/1e9:.1f} GB", flush=True)
+        download(batch)
+        for f in batch:
+            print(f"   ⬆️ [{len(uploaded)+1}/{len(wanted)}] {f}  {human(wanted[f])}", flush=True)
+            began = time.time()
+            uploaded[f] = api._upload_file(f, str(WORK / f), blob_type, context, False, None)
+            took = max(time.time() - began, 0.001)
+            print(f"   ✅ {f} uploaded in {took:.0f} s ({wanted[f]/took/1e6:.0f} MB/s)", flush=True)
+            (WORK / f).unlink()
+        done, spent = sum(wanted[f] for f in uploaded), time.time() - t0
+        print(f"🏁 Overall [{bar(done, total)}] {done/1e9:.1f}/{total/1e9:.1f} GB, "
+              f"{spent/3600:.1f} h so far, ETA {spent * (total-done) / done / 3600:.1f} h", flush=True)
+    for f in wanted:
+        request.files.append(api._new_file(uploaded[f]))
+
+api.upload_files = batched_upload
+(META / "dataset-metadata.json").write_text(json.dumps({
+    "id": DATASET, "title": DATASET.split("/")[1], "licenses": [{"name": "CC0-1.0"}]}))
+
+for attempt in range(1, 6):
+    try:
+        if exists:
+            result = api.dataset_create_version(str(META), "3-4-5-6-man + selected 7-man WDL", convert_to_csv=False)
+        else:
+            result = api.dataset_create_new(str(META), public=PUBLIC, convert_to_csv=False)
+        break
+    except Exception as e:
+        print(f"⚠️ Attempt {attempt}/5: {type(e).__name__}: {e}", flush=True)
+        if attempt == 5:
+            raise
+        time.sleep(60)
+assert result.status.lower() == "ok", f"❌ Kaggle rejected it: {result.error}"
+print(f"\n📤 Upload accepted: {result.url}")
+
+# 🔎 Wait for Kaggle to process it, then compare names and sizes
+deadline = time.time() + 2 * 3600
+while True:
+    try:
+        remote = remote_files()
+        if remote == wanted:
+            print(f"🎉 Done! {len(remote)} files, {total/1e9:.1f} GB: https://www.kaggle.com/datasets/{DATASET}")
+            break
+        print(f"⏳ Still processing ({len(remote)} files listed)", flush=True)
+    except Exception as e:
+        print(f"⏳ {type(e).__name__}: {e}", flush=True)
+    if time.time() > deadline:
+        raise RuntimeError("❌ Dataset still doesn't match after 2 h; check its page on Kaggle")
+    time.sleep(60)
