@@ -1,0 +1,54 @@
+# ♟️ lc0 test90 → Syzygy-rescored binpacks → Hugging Face
+# Rerun with the same settings to continue: anything already on Hugging Face is skipped.
+FROM_TS   = "20250922-1817"
+TO_TS     = "20251106-0917"
+PART      = "1/1"      # to run 4 notebooks at once, use "1/4", "2/4", "3/4" and "4/4"
+HF_REPO   = "jshriver/t90-binpacks-raw"
+MAX_HOURS = 11         # stop starting new tarballs in time for Kaggle's 12-hour cutoff
+CONNECTIONS = 4        # per download: the lc0 server limits each one to about 1.8 MB/s
+TABLES    = 540        # .rtbw files expected: 520 in jshriver/syzygy + 20 in jshriver/syzygy7p
+REPO_URL  = "https://github.com/jshriver/lc0v6-binpack-converter"
+
+import os, shutil, subprocess, sys, time
+from pathlib import Path
+from kaggle_secrets import UserSecretsClient
+
+began = time.time()
+os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN").strip()
+
+# ♟️ Find the attached tablebases, and stop if any are missing so every binpack is made the same way
+found = {}
+for folder, _, files in os.walk("/kaggle/input", followlinks=True):
+    count = sum(f.endswith(".rtbw") for f in files)
+    if count:
+        found[folder] = count
+for folder, count in found.items():
+    print(f"♟️ {count} tables in {folder}")
+assert sum(found.values()) == TABLES, (
+    f"❌ Expected {TABLES} tables, found {sum(found.values())}. Attach jshriver/syzygy and jshriver/syzygy7p (Add Input).")
+
+def sh(cmd, **kw):
+    print(f"$ {cmd}", flush=True)
+    subprocess.run(cmd, shell=True, check=True, **kw)
+
+# 🦀 Build the converter
+base = max((Path(p) for p in ("/tmp", "/kaggle/tmp") if Path(p).is_dir()), key=lambda p: shutil.disk_usage(p).free)
+SRC, WORK, OUT = base / "converter", base / "lc0-work", Path("/kaggle/working")
+print(f"💾 {base}: {shutil.disk_usage(base).free/1e9:.0f} GB free, {os.cpu_count()} CPUs")
+shutil.rmtree(SRC, ignore_errors=True)
+sh(f"{sys.executable} -m pip install -q requests beautifulsoup4 huggingface_hub")
+sh("(apt-get update -qq && apt-get install -y -qq aria2) > /dev/null")
+sh("curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal")
+sh(f"git clone -q --depth 1 {REPO_URL} {SRC} && git -C {SRC} log --oneline -1")
+sh(". $HOME/.cargo/env && cargo build --release --locked", cwd=SRC)
+print(f"🦀 Ready in {(time.time()-began)/60:.1f} min", flush=True)
+
+# 🚂 Download, convert and upload
+code = subprocess.run([
+    sys.executable, "-u", "fetch_and_convert_t90.py",
+    "--from", FROM_TS, "--to", TO_TS, "--part", PART,
+    "--syzygy-path", ":".join(found), "--backpropagate",
+    "--work-dir", str(WORK), "--out-dir", str(OUT),
+    "--hf-repo", HF_REPO, "--prefetch", "--connections", str(CONNECTIONS), "--max-hours", str(MAX_HOURS - (time.time() - began) / 3600),
+], cwd=SRC).returncode
+assert code == 0, f"❌ fetch_and_convert_t90.py exited with {code}, see the log above"
