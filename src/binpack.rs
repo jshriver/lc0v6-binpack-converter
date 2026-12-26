@@ -53,7 +53,7 @@
 //!   - `result` flips sign between the two (this falls out automatically
 //!     since lc0's `result_q` is already side-to-move relative).
 //!
-//! The caller (see `main.rs::process_file`) is responsible for handing us a
+//! The caller (see `main.rs::convert_file`) is responsible for handing us a
 //! `ply` that increments by one per record within a game and starts over at
 //! each new file/game. We just thread it through to the entry unchanged.
 //!
@@ -75,8 +75,9 @@
 //!
 //! ## Syzygy tablebase integration
 //!
-//! When a `SyzygyProber` is provided and a position has ≤7 pieces, we probe
-//! the WDL value for that position.  On the first hit within a game:
+//! When a `SyzygyProber` is provided and a position is within reach of the
+//! loaded tables, we probe the WDL value for that position.  On the first
+//! hit within a game:
 //!
 //! - All positions from the hit forward to end-of-game have their result
 //!   patched to the TB value (with sign flipped per ply, STM-relative).
@@ -94,9 +95,14 @@
 //!
 //! ## Game buffer
 //!
-//! To support result patching we buffer all entries for a game before writing.
-//! Call `flush_game(mode)` at the end of each game (i.e. each .gz
-//! file) and `flush()` once at the very end to finalise the stream.
+//! To support result patching we buffer all entries for a game before
+//! writing. Conversion lives in `GameBuffer`, which owns no file handles
+//! and borrows the prober immutably, so several games can be converted on
+//! different threads at once; `BinpackWriter` is the serial half that
+//! turns a finished `GameBuffer` into bytes. Build one `GameBuffer` per
+//! game (i.e. per .gz file), hand it to `BinpackWriter::write_game(buf,
+//! mode)`, and call `flush()` once at the very end to finalise the
+//! stream.
 //!
 //! ## Stats: `tb_hits` vs `positions_corrected`
 //!
@@ -104,7 +110,8 @@
 //!
 //! - `tb_hits` counts **games** that produced at least one Syzygy probe hit.
 //!   Since probing stops the moment a game gets its first hit (see
-//!   `buffer_record`), this can only ever be incremented once per game — it
+//!   `GameBuffer::push_record`), this can only ever be incremented once
+//!   per game — it
 //!   does *not* grow with `--backpropagate`, because backpropagation doesn't
 //!   create more hits, it just makes existing hits reach further.
 //! - `positions_corrected` counts **individual training positions** whose
@@ -384,12 +391,14 @@ struct ConvertedEntry {
 /// be mirrored vertically before being applied to the standard-orientation FEN.
 ///
 /// `ply` is the caller-tracked position of this record within its game.
-/// `prober` is the Syzygy tablebase prober; probe is skipped if `None` is
-/// passed or if `prober.probe()` returns `None` (e.g. >7 pieces, no hit).
+/// `prober` is the Syzygy tablebase prober, or `None` to skip probing
+/// entirely — which is what the caller passes once this game already has
+/// a hit. The probe also yields `None` when the prober has no tables, the
+/// position is out of range, or it simply misses.
 fn record_to_converted(
     rec:    &V6Record,
     ply:    u16,
-    prober: &SyzygyProber,
+    prober: Option<&SyzygyProber>,
 ) -> Result<ConvertedEntry, BinpackError> {
     let fen = record_to_fen(rec).map_err(BinpackError::Fen)?;
     let pos = Position::from_fen(&fen)
@@ -417,7 +426,7 @@ fn record_to_converted(
     let legality = check_legal_standard_chess(&uci, &fen)?;
 
     // Syzygy probe — reuses the already-parsed shakmaty position.
-    let tb_result = prober.probe(&fen, &legality.shakmaty_pos);
+    let tb_result = prober.and_then(|p| p.probe(&fen, &legality.shakmaty_pos));
 
     let mv = parse_uci_move(&uci, &pos)?;
 
@@ -474,6 +483,77 @@ struct BufferedEntry {
     entry:     TrainingDataEntry,
     /// STM-relative TB result if the probe hit at this position.
     tb_result: Option<i16>,
+}
+
+// ── Game buffer (the parallel half) ───────────────────────────────────────────
+
+/// What `GameBuffer::push_record` did with a record.
+pub enum Pushed {
+    /// Converted and buffered.
+    Buffered,
+    /// Dropped for a recoverable reason — an FRC position, an illegal
+    /// move, an unusable FEN. Carries the error so the caller can report
+    /// it; the game itself is unaffected.
+    Skipped(BinpackError),
+}
+
+/// All converted entries for one game, awaiting TB propagation and writing.
+///
+/// Holds no file handles and takes the prober by shared reference, so
+/// building one touches nothing another thread is using. That is what lets
+/// the driver convert several games concurrently and still write them in
+/// input order.
+#[derive(Default)]
+pub struct GameBuffer {
+    entries: Vec<BufferedEntry>,
+    /// Records dropped for a recoverable conversion error.
+    skipped: usize,
+    /// Set once this game has had a Syzygy hit.
+    tb_hit:  bool,
+}
+
+impl GameBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Convert one record at game-relative `ply` and buffer it.
+    ///
+    /// Probing stops for the rest of the game after the first hit: the WDL
+    /// outcome is monotonically consistent along the mainline, so further
+    /// probes would only cost disk I/O. Previously this was expressed by
+    /// handing `record_to_converted` a throwaway `SyzygyProber::disabled()`,
+    /// which allocated a fresh `Tablebase` — two hash maps pre-sized to 145
+    /// entries — for every record in the dataset, hit or not.
+    ///
+    /// `Err` is reserved for fatal IO / writer errors; a record that merely
+    /// cannot be converted comes back as `Ok(Pushed::Skipped(_))`.
+    pub fn push_record(
+        &mut self,
+        rec:    &V6Record,
+        ply:    u16,
+        prober: &SyzygyProber,
+    ) -> Result<Pushed, BinpackError> {
+        let prober = if self.tb_hit { None } else { Some(prober) };
+
+        match record_to_converted(rec, ply, prober) {
+            Ok(converted) => {
+                if converted.tb_result.is_some() {
+                    self.tb_hit = true;
+                }
+                self.entries.push(BufferedEntry {
+                    entry:     converted.entry,
+                    tb_result: converted.tb_result,
+                });
+                Ok(Pushed::Buffered)
+            }
+            Err(e @ BinpackError::Io(_)) | Err(e @ BinpackError::Writer(_)) => Err(e),
+            Err(e) => {
+                self.skipped += 1;
+                Ok(Pushed::Skipped(e))
+            }
+        }
+    }
 }
 
 // ── Result propagation ────────────────────────────────────────────────────────
@@ -577,14 +657,15 @@ impl WdlCounts {
 
 // ── Writer ────────────────────────────────────────────────────────────────────
 
-/// Writes V6Records to a `.binpack` file, appending if the file already exists.
+/// Writes finished games to a `.binpack` file, appending if the file
+/// already exists.
 ///
-/// Records are buffered per game (one `.gz` file = one game).  Call
-/// `flush_game(mode)` at the end of each game and `flush()` once
-/// at the very end to finalise the stream.
+/// Records are converted and buffered per game (one `.gz` file = one game)
+/// in a `GameBuffer`; this type only consumes them. Call
+/// `write_game(buf, mode)` per game and `flush()` once at the very end to
+/// finalise the stream.
 pub struct BinpackWriter {
     inner:                Option<CompressedTrainingDataEntryWriter<BufWriter<File>>>,
-    game_buf:             Vec<BufferedEntry>,
     written:              usize,
     skipped:              usize,
     /// Number of games that produced at least one Syzygy probe hit.
@@ -612,7 +693,6 @@ impl BinpackWriter {
             .map_err(|e| BinpackError::Writer(e.to_string()))?;
         Ok(Self {
             inner:               Some(inner),
-            game_buf:            Vec::new(),
             written:             0,
             skipped:             0,
             tb_hits:             0,
@@ -622,74 +702,37 @@ impl BinpackWriter {
         })
     }
 
-    /// Buffer one record at the given game-relative `ply`.
-    ///
-    /// The Syzygy probe is skipped for this position if `prober` has no
-    /// tables loaded, the position has >7 pieces, or the position is not
-    /// in the tablebase.  Probing is also skipped once a TB hit has already
-    /// been recorded in the current game buffer — pass `tb_hit_found` as
-    /// `true` once the caller detects a hit to avoid further disk I/O.
-    ///
-    /// Returns:
-    /// - `Ok((true, hit))`  — entry buffered; `hit` is `true` if this record
-    ///                        produced the first TB hit in the current game.
-    /// - `Ok((false, _))`  — record skipped due to recoverable conversion error.
-    /// - `Err(_)`           — fatal IO / writer error.
-    pub fn buffer_record(
-        &mut self,
-        rec:           &V6Record,
-        ply:           u16,
-        prober:        &SyzygyProber,
-        tb_hit_found:  bool,
-    ) -> Result<(bool, bool), BinpackError> {
-        // Once we have a TB hit in this game we stop probing to avoid
-        // unnecessary disk I/O.  Achieve this by passing a disabled prober.
-        let disabled = SyzygyProber::disabled();
-        let effective_prober: &SyzygyProber = if tb_hit_found { &disabled } else { prober };
-
-        match record_to_converted(rec, ply, effective_prober) {
-            Ok(converted) => {
-                let new_hit = converted.tb_result.is_some();
-                if new_hit {
-                    self.tb_hits += 1;
-                }
-                self.game_buf.push(BufferedEntry {
-                    entry:     converted.entry,
-                    tb_result: converted.tb_result,
-                });
-                Ok((true, new_hit))
-            }
-            Err(e @ BinpackError::Io(_)) | Err(e @ BinpackError::Writer(_)) => Err(e),
-            Err(_) => {
-                self.skipped += 1;
-                Ok((false, false))
-            }
-        }
-    }
-
-    /// Flush the current game buffer to the binpack stream.
+    /// Write one finished game to the binpack stream.
     ///
     /// Applies Syzygy result propagation (forward always; backward per
     /// `mode` — see `BackpropMode`), then writes all buffered entries.
     ///
     /// Tallies `wdl_original` from the pre-propagation results and
-    /// `wdl_corrected` from the final written results, and accumulates
+    /// `wdl_corrected` from the final written results, accumulates
     /// `positions_corrected` by counting how many entries' results
-    /// actually changed value during propagation.
+    /// actually changed value during propagation, and folds in the records
+    /// the game dropped as unconvertible.
     ///
-    /// Call this once per game (i.e. once per `.gz` file).
-    pub fn flush_game(&mut self, mode: BackpropMode) -> Result<(), BinpackError> {
+    /// Call this once per game (i.e. once per `.gz` file), in input order.
+    pub fn write_game(&mut self, game: GameBuffer, mode: BackpropMode) -> Result<(), BinpackError> {
+        let GameBuffer { mut entries, skipped, tb_hit } = game;
+
+        self.skipped += skipped;
+        if tb_hit {
+            self.tb_hits += 1;
+        }
+
         // Snapshot original results before any TB patching.
-        for e in &self.game_buf {
+        for e in &entries {
             self.wdl_original.tally(e.entry.result);
         }
 
         // Patch results using TB hits (if any), and record how many
         // positions actually changed as a result.
-        self.positions_corrected += propagate_tb_result(&mut self.game_buf, mode);
+        self.positions_corrected += propagate_tb_result(&mut entries, mode);
 
-        let writer = self.inner.as_mut().expect("flush_game called after flush");
-        for buffered in self.game_buf.drain(..) {
+        let writer = self.inner.as_mut().expect("write_game called after flush");
+        for buffered in entries {
             // Tally corrected result (may be identical to original if no TB hit).
             self.wdl_corrected.tally(buffered.entry.result);
             writer

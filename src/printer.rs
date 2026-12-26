@@ -208,7 +208,7 @@ fn print_normal(index: usize, filename: &str, rec: &V6Record) {
     );
 
     let mut entries: Vec<(usize, f32)> = rec
-        .probabilities
+        .policy_slice()
         .iter()
         .enumerate()
         .filter(|(_, p)| **p >= 0.0)
@@ -235,10 +235,10 @@ fn print_full(index: usize, filename: &str, rec: &V6Record) {
 
     println!(
         "\n  ── Full policy ({} entries) ──",
-        rec.probabilities.len()
+        rec.policy_slice().len()
     );
 
-    for (i, &p) in rec.probabilities.iter().enumerate() {
+    for (i, &p) in rec.policy_slice().iter().enumerate() {
         if p >= 0.0 {
             println!(
                 "    policy[{i:>4}] = {p:.6}  ({})",

@@ -2,24 +2,25 @@
 
 import argparse
 import re
-import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import textwrap
 import time
 from pathlib import Path
 
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 
 ###############################################################################
 # Configuration
 ###############################################################################
 
-BASE_URL       = "https://data.lczero.org/files/training_data/test91/"
-PARSER_BIN     = Path("./target/release/lc0v6-binpack-converter")
+BASE_URL       = "https://storage.lczero.org/files/training_data/test80/"
+PARSER_BIN     = Path("target/release/lc0v6-binpack-converter" + (".exe" if sys.platform == "win32" else "")).resolve()
 TIMESTAMP_RE   = re.compile(r"(\d{8}-\d{4})")
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
@@ -69,22 +70,73 @@ def run(cmd: list[str]) -> int:
     return ret
 
 
-def run_with_spinner(cmd: list[str], label: str) -> int:
-    global current_proc
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    current_proc = proc
+class Interrupted(Exception):
+    pass
 
-    i = 0
-    while proc.poll() is None:
-        frame = SPINNER_FRAMES[i % len(SPINNER_FRAMES)]
-        print(f"\r{frame} {label}", end="", flush=True)
-        i += 1
-        time.sleep(0.15)
 
-    ret = proc.wait()
-    current_proc = None
-    print(f"\r{'✅' if ret == 0 else '❌'} {label}" + " " * 10)
-    return ret
+class ProgressReader:
+    """File-like wrapper that shows download progress and honours Ctrl+C."""
+
+    def __init__(self, raw, total: int, label: str):
+        self.raw, self.total, self.label = raw, total, label
+        self.done = 0
+        self.frame = 0
+        self.last = 0.0
+
+    def read(self, size: int = -1) -> bytes:
+        if stop_requested:
+            raise Interrupted
+        data = self.raw.read(size)
+        self.done += len(data)
+        now = time.monotonic()
+        if now - self.last >= 0.15:
+            self.last = now
+            self.frame = (self.frame + 1) % len(SPINNER_FRAMES)
+            pct = f" {100 * self.done / self.total:5.1f}%" if self.total > 0 else ""
+            print(f"\r{SPINNER_FRAMES[self.frame]} {self.label}{pct}", end="", flush=True)
+        return data
+
+
+def download_and_extract(url: str, name: str, work_dir: Path) -> None:
+    """Stream a tarball into work_dir/name without saving the tarball.
+
+    Extracts to a .partial directory first, so an interrupted download is
+    never mistaken for a complete one.
+    """
+    label   = f"Downloading {name}.tar"
+    partial = work_dir / f"{name}.partial"
+    if partial.exists():
+        shutil.rmtree(partial)
+    partial.mkdir()
+    try:
+        with requests.get(url, headers=HEADERS, stream=True, timeout=60) as resp:
+            resp.raise_for_status()
+            total  = int(resp.headers.get("Content-Length", -1))
+            reader = ProgressReader(resp.raw, total, label)
+            with tarfile.open(fileobj=reader, mode="r|", bufsize=1 << 20) as tar:
+                for member in tar:
+                    tar.extract(member, partial, filter="data")
+                    tar.members.clear()  # don't accumulate headers in memory
+            while reader.read(1 << 20):  # drain; also detects truncation
+                pass
+            if total > 0 and reader.done != total:
+                raise OSError(f"incomplete download: {reader.done} of {total} bytes")
+
+        # Antivirus may briefly hold new files open on Windows, blocking the rename
+        for attempt in range(10):
+            try:
+                (partial / name).rename(work_dir / name)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(1)
+    except BaseException:
+        print(f"\r❌ {label}" + " " * 10)
+        raise
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+    print(f"\r✅ {label}" + " " * 10)
 
 
 def timestamp_of(filename: str) -> str | None:
@@ -98,7 +150,7 @@ def timestamp_of(filename: str) -> str | None:
 
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawDescriptionHelpFormatter,
-    description="Download lc0 Test91 training data and convert it into binpacks.",
+    description="Download lc0 Test90 training data and convert it into binpacks.",
     epilog=textwrap.dedent("""
         Examples:
           Process a range (--from is the older timestamp, --to is the newer one):
@@ -124,6 +176,13 @@ parser = argparse.ArgumentParser(
                 --from 20251106-1117 \\
                 --syzygy-path /path/to/syzygy \\
                 --backpropagate-limit 10
+
+          Under WSL, keep the thousands of extracted .gz files off the
+          Windows drive (they are read back once each and then deleted):
+            %(prog)s \\
+                --from 20251106-1117 \\
+                --work-dir ~/lc0-work \\
+                --out-dir  /mnt/e/binpacks
     """),
 )
 parser.add_argument("--from", dest="from_ts", metavar="TIMESTAMP",
@@ -132,6 +191,16 @@ parser.add_argument("--to", dest="to_ts", metavar="TIMESTAMP",
                     help="End timestamp, e.g. 20251107-0917 (inclusive)")
 parser.add_argument("--syzygy-path", metavar="PATHS",
                     help="Colon-separated Syzygy tablebase directories (passed through to parser)")
+parser.add_argument("--work-dir", metavar="DIR", default=".",
+                    help="Where tarballs are extracted (default: current directory). "
+                         "Under WSL, point this at a native Linux path such as "
+                         "~/lc0-work rather than a /mnt/<drive> path: creating and "
+                         "re-reading ~7000 small files per tarball across the 9p "
+                         "bridge costs several times what the conversion itself does.")
+parser.add_argument("--out-dir", metavar="DIR", default=".",
+                    help="Where .binpack files are written (default: current directory)")
+parser.add_argument("--jobs", "-j", type=int, metavar="N",
+                    help="Converter worker threads (default: one per CPU)")
 parser.add_argument("--backpropagate", action="store_true",
                     help="Propagate first Syzygy hit backward to move 1 (requires --syzygy-path)")
 parser.add_argument("--backpropagate-limit", type=int, metavar="N",
@@ -150,6 +219,11 @@ if not PARSER_BIN.exists():
     print(f"❌ Parser binary not found: {PARSER_BIN}")
     sys.exit(1)
 
+WORK_DIR = Path(args.work_dir).expanduser().resolve()
+OUT_DIR  = Path(args.out_dir).expanduser().resolve()
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
 if args.backpropagate and not args.syzygy_path:
     print("❌ --backpropagate requires --syzygy-path")
     sys.exit(1)
@@ -164,6 +238,8 @@ if args.backpropagate_limit and not args.syzygy_path:
 
 def build_parser_flags() -> list[str]:
     flags = ["--summary"]
+    if args.jobs:
+        flags += ["--jobs", str(args.jobs)]
     if args.syzygy_path:
         flags += ["--syzygy-path", args.syzygy_path]
     if args.backpropagate_limit is not None:
@@ -176,7 +252,7 @@ def build_parser_flags() -> list[str]:
 # Fetch tarball list
 ###############################################################################
 
-banner("🌐 Fetching Test91 tarball list")
+banner("🌐 Fetching Test80 tarball list")
 
 resp = requests.get(BASE_URL, headers=HEADERS, timeout=30)
 resp.raise_for_status()
@@ -223,6 +299,10 @@ if args.from_ts:
     print(f"📍 From              : {args.from_ts}")
 if args.to_ts:
     print(f"🏁 To                : {args.to_ts}")
+print(f"📁 Work dir          : {WORK_DIR}")
+print(f"💾 Output dir        : {OUT_DIR}")
+if args.jobs:
+    print(f"🧵 Worker threads    : {args.jobs}")
 if args.syzygy_path:
     print(f"♟️  Syzygy path       : {args.syzygy_path}")
 if args.backpropagate_limit is not None:
@@ -248,8 +328,8 @@ for tarball in tarballs:
 
     name         = tarball.removesuffix(".tar")
     url          = f"{BASE_URL}{tarball}"
-    extract_path = Path(name)
-    binpack_path = Path(f"{name}.binpack")
+    extract_path = WORK_DIR / name
+    binpack_path = OUT_DIR / f"{name}.binpack"
 
     banner(f"🚂 Processing {tarball}")
 
@@ -267,11 +347,15 @@ for tarball in tarballs:
             print("⏭️  Tarball is empty (10240 bytes), skipping.")
             continue
 
-        cmd = f"set -o pipefail; wget -qO- {shlex.quote(url)} | tar -xf -"
-        ret = run_with_spinner(["bash", "-c", cmd], f"Downloading {tarball}")
-        if ret != 0:
-            print(f"❌ Download/extract failed (exit {ret})")
-            sys.exit(ret)
+        try:
+            download_and_extract(url, name, WORK_DIR)
+        except Interrupted:
+            print("🛑 Stopping due to interrupt.")
+            sys.exit(130)
+        except (requests.RequestException, urllib3.exceptions.HTTPError,
+                tarfile.TarError, OSError) as e:
+            print(f"❌ Download/extract failed: {type(e).__name__}: {e}")
+            sys.exit(1)
     else:
         print("📂 Already extracted.")
 

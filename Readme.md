@@ -66,7 +66,9 @@ lc0v6-binpack-converter [OPTIONS] [<file> ...]
 | `--summary` | Print aggregate statistics (versions, formats, Q/D averages, adjudication rate, etc.) at the end |
 | `-o`, `--output <file>` | Export to a `.binpack` file (appends if it already exists) |
 | `-d`, `--input-dir <dir>` | Process every `.gz` file in a directory, sorted by filename. Avoids OS/shell glob limits — useful when a training run has thousands of game files. Can be combined with explicit file arguments. |
-| `--syzygy-path <paths>` | Colon-separated (semicolon on Windows) list of Syzygy tablebase directories. Positions with ≤7 pieces are probed; the first hit in a game overrides the result and is propagated forward through the rest of the game. |
+| `-j`, `--jobs N` | Worker threads for conversion (default: one per CPU). Each `.gz` file is an independent game, so this scales nearly linearly and also keeps more than one tablebase read in flight at a time. Forced to 1 by `-b`/`-n`/`-f`, `--limit` and `--skip`, which are defined over the run as a whole. Output is byte-identical at any thread count. |
+| `--syzygy-path <paths>` | Colon-separated (semicolon on Windows) list of Syzygy tablebase directories. Positions within reach of the loaded tables are probed; the first hit in a game overrides the result and is propagated forward through the rest of the game. |
+| `--no-mmap` | Read tablebases with ordinary `read` syscalls instead of memory maps. See [Tablebase read performance](#tablebase-read-performance). |
 | `--backpropagate` | Also propagate the first Syzygy hit **backward to move 1** (unlimited distance). Requires `--syzygy-path`. |
 | `--backpropagate-limit N` | Like `--backpropagate`, but only patches the `N` plies immediately **before** the hit, instead of going all the way back to move 1. Enables backward propagation on its own — you don't need `--backpropagate` as well. See [Choosing a backpropagation mode](#choosing-a-backpropagation-mode) below. |
 | `-h`, `--help` | Show usage |
@@ -95,6 +97,9 @@ lc0v6-binpack-converter -d /data/training -o out.binpack --syzygy-path /tb/syzyg
 
 # Export with backprop capped at 30 plies before each tablebase hit
 lc0v6-binpack-converter -d /data/training -o out.binpack --syzygy-path /tb/syzygy --backpropagate-limit 30
+
+# Pin the conversion to 8 worker threads
+lc0v6-binpack-converter -d /data/training -o out.binpack -j 8
 
 # Inspect the first 10 records of a single file
 lc0v6-binpack-converter --normal --limit 10 game.gz
@@ -156,6 +161,42 @@ its own.
 
 If neither flag is given but `--syzygy-path` is, you get forward-only
 correction, which is always safe to enable.
+
+### Tablebase read performance
+
+`shakmaty-syzygy`'s default table reader issues one `read` syscall per
+primitive value it pulls out of a table file — the Huffman symbol table is
+walked two bytes at a time. A measured run did **1.4 million read syscalls
+to move about 1.2 MB**, roughly 9 bytes per syscall. On a local filesystem
+each one costs about a microsecond and nobody notices. Across a filesystem
+boundary with real per-request latency — a WSL `/mnt/<drive>` (9p/DrvFs)
+mount, a network share, a USB-attached drive — every one is a round trip,
+and the run takes hundreds of times longer while *neither CPU nor disk
+utilisation looks busy*, because there is only ever one tiny request in
+flight.
+
+So tables are memory-mapped by default. Measured on the same 200 games with
+the tablebases on a WSL `/mnt/` mount:
+
+| Reader | Wall |
+|---|---|
+| `--no-mmap` (read syscalls) | > 4.5 min (abandoned) |
+| memory-mapped (default) | 1.9 s |
+
+Memory mapping turns reads into page faults, which means an I/O error —
+a tablebase drive that disconnects mid-run, or a table file edited
+underneath a running conversion — raises `SIGBUS` instead of returning an
+error. Pass `--no-mmap` if you would rather have the clean error than the
+speed.
+
+Two further notes if tablebase probing dominates your runtime:
+
+- Positions are only probed when their piece count is within what the
+  loaded tables actually cover, so a 6-man set never pays for a 7-piece
+  probe.
+- Probes are high-latency random reads. A single thread can only have one
+  outstanding at a time, so raising `-j` is what actually keeps the drive
+  busy.
 
 ### Load-time table inventory
 

@@ -116,9 +116,16 @@ pub struct V6Record {
     pub input_format:              u32,
 
     /// Policy probabilities for all 1858 lc0 moves. -1.0 = unvisited.
-    pub probabilities:             Box<[f32; 1858]>,
+    ///
+    /// Only decoded when the caller asks for it — see `from_bytes`. The
+    /// binpack conversion path needs `best_idx` and nothing else, so
+    /// decoding 7432 bytes into a heap-allocated array for every record
+    /// was pure overhead there. `None` means "not decoded", never "absent".
+    probabilities:                 Option<Box<[f32; 1858]>>,
     /// Input board planes as 64-bit bitboards (bit-reversed bytes vs standard).
-    pub planes:                    Box<[u64; 104]>,
+    /// Stored inline: 832 bytes is cheaper to copy once than to heap-allocate
+    /// per record.
+    pub planes:                    [u64; 104],
 
     pub castling_us_ooo:           u8,
     pub castling_us_oo:            u8,
@@ -160,15 +167,23 @@ pub struct V6Record {
 
 impl V6Record {
     /// Parse one record from a byte slice of at least `RECORD_SIZE` bytes.
-    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+    ///
+    /// `want_policy` controls whether the 1858-entry policy array is
+    /// decoded. Pass `false` unless the record is going to be printed:
+    /// nothing on the conversion path reads it, and skipping it drops a
+    /// 7.4 KB allocation and a 1858-iteration loop from every record.
+    pub fn from_bytes(b: &[u8], want_policy: bool) -> Option<Self> {
         if b.len() < RECORD_SIZE { return None; }
 
-        let mut probabilities = Box::new([0f32; 1858]);
-        for i in 0..1858 {
-            probabilities[i] = rf32(b, OFF_PROBABILITIES + i * 4);
-        }
+        let probabilities = want_policy.then(|| {
+            let mut p = Box::new([0f32; 1858]);
+            for i in 0..1858 {
+                p[i] = rf32(b, OFF_PROBABILITIES + i * 4);
+            }
+            p
+        });
 
-        let mut planes = Box::new([0u64; 104]);
+        let mut planes = [0u64; 104];
         for i in 0..104 {
             planes[i] = ru64(b, OFF_PLANES + i * 8);
         }
@@ -228,14 +243,20 @@ impl V6Record {
     /// Loss probability: L = (1 - Q - D) / 2
     pub fn root_loss_prob(&self) -> f32 { (1.0 - self.root_q - self.root_d) / 2.0 }
 
+    /// Decoded policy as a slice, empty if the record was parsed with
+    /// `want_policy == false`.
+    pub fn policy_slice(&self) -> &[f32] {
+        self.probabilities.as_deref().map_or(&[][..], |p| &p[..])
+    }
+
     /// Number of visited (non-negative) policy moves.
     pub fn num_visited_moves(&self) -> usize {
-        self.probabilities.iter().filter(|p| **p >= 0.0).count()
+        self.policy_slice().iter().filter(|p| **p >= 0.0).count()
     }
 
     /// (index, probability) of the highest-probability policy move.
     pub fn best_policy_move(&self) -> (usize, f32) {
-        self.probabilities
+        self.policy_slice()
             .iter()
             .enumerate()
             .filter(|(_, p)| **p >= 0.0)
