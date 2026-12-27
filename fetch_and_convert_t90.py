@@ -34,6 +34,7 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; lc0-fetcher/1.0)"}
 
 current_proc: subprocess.Popen | None = None
 stop_requested = False
+signalled      = False                 # unlike stop_requested, only set by Ctrl+C or a kill
 live_progress  = sys.stdout.isatty()   # spinner on a terminal, plain lines in a log
 start_time     = time.monotonic()
 
@@ -42,8 +43,8 @@ start_time     = time.monotonic()
 ###############################################################################
 
 def handle_signal(signum, frame):
-    global stop_requested, current_proc
-    stop_requested = True
+    global stop_requested, signalled, current_proc
+    stop_requested = signalled = True
     print("\n🛑 Interrupt received")
     if current_proc and current_proc.poll() is None:
         print("⚡ Stopping active process...")
@@ -229,24 +230,39 @@ class HubStore:
         self.api.auth_check(repo, repo_type="dataset", write=True)
         self.files = set(self.api.list_repo_files(repo, repo_type="dataset"))
 
-    def upload(self, path: Path) -> float:
-        """Returns the seconds taken. Raises if every attempt fails, keeping the file."""
+    def upload(self, paths: list[Path]) -> float:
+        """Upload several files as one commit, as Hugging Face limits commits per hour.
+
+        Returns the seconds taken. Raises if every attempt fails, keeping the files.
+        """
+        from huggingface_hub import CommitOperationAdd
+
         begin = time.monotonic()
-        size  = path.stat().st_size
+        size  = sum(p.stat().st_size for p in paths)
+        title = f"Add {paths[0].name}" if len(paths) == 1 else f"Add {len(paths)} binpacks"
         for attempt in range(1, 6):
             try:
-                self.api.upload_file(path_or_fileobj=str(path), path_in_repo=path.name,
-                                     repo_id=self.repo, repo_type="dataset",
-                                     commit_message=f"Add {path.name}")
+                self.api.create_commit(
+                    repo_id=self.repo, repo_type="dataset", commit_message=title,
+                    operations=[CommitOperationAdd(path_in_repo=p.name, path_or_fileobj=str(p))
+                                for p in paths])
                 break
             except Exception as e:
-                print(f"⚠️  Upload attempt {attempt}/5 of {path.name}: {type(e).__name__}: {e}", flush=True)
-                if attempt == 5:
+                print(f"⚠️  Upload attempt {attempt}/5 of {len(paths)} binpacks: {type(e).__name__}: {e}", flush=True)
+                if attempt == 5 or signalled:
                     raise
-                time.sleep(15 * 2 ** (attempt - 1))
-        path.unlink()
+                # The commit limit is per hour, so the usual short waits are no use against it
+                limited = getattr(getattr(e, "response", None), "status_code", None) == 429
+                wait    = 900 if limited else 15 * 2 ** (attempt - 1)
+                if limited:
+                    print(f"🐌 Hugging Face rate limit, trying again in {wait // 60} min", flush=True)
+                until = time.monotonic() + wait
+                while time.monotonic() < until and not signalled:
+                    time.sleep(1)
+        for p in paths:
+            p.unlink()
         took = time.monotonic() - begin
-        print(f"🤗 Uploaded {path.name}: {size / 1e6:.0f} MB in {took:.0f}s", flush=True)
+        print(f"🤗 Uploaded {len(paths)} binpacks in one commit: {size / 1e6:.0f} MB in {took:.0f}s", flush=True)
         return took
 
 
@@ -302,7 +318,7 @@ parser = argparse.ArgumentParser(
                 --work-dir ~/lc0-work \\
                 --out-dir  /mnt/e/binpacks
 
-          Unattended, uploading each binpack to Hugging Face (reads HF_TOKEN).
+          Unattended, uploading the binpacks to Hugging Face (reads HF_TOKEN).
           Rerun the same command to continue where it stopped:
             %(prog)s \\
                 --from 20251106-1117 \\
@@ -331,9 +347,13 @@ parser.add_argument("--backpropagate", action="store_true",
 parser.add_argument("--backpropagate-limit", type=int, metavar="N",
                     help="Like --backpropagate but only patches N plies before the hit (implies --backpropagate)")
 parser.add_argument("--hf-repo", metavar="USER/NAME",
-                    help="Upload each binpack to this Hugging Face dataset, delete the local copy, "
+                    help="Upload the binpacks to this Hugging Face dataset, delete the local copies, "
                          "and skip tarballs whose binpack is already there (needs huggingface_hub "
                          "and a write token in HF_TOKEN)")
+parser.add_argument("--commit-minutes", type=float, metavar="M", default=10,
+                    help="Collect finished binpacks and upload them as one commit about every M "
+                         "minutes (default: 10), as Hugging Face allows 128 commits per hour. "
+                         "Needs --hf-repo")
 parser.add_argument("--prefetch", action="store_true",
                     help="Download the next tarball while the current one converts")
 parser.add_argument("--connections", type=int, metavar="N", default=1, choices=range(1, 17),
@@ -472,6 +492,7 @@ if args.hf_repo:
     selected = len(tarballs)
     tarballs = [t for t in tarballs if t.removesuffix(".tar") + ".binpack" not in hub.files]
     print(f"🤗 Hugging Face      : {args.hf_repo}")
+    print(f"📚 Commits           : one per {args.commit_minutes:g} min")
     print(f"⏭️  Already uploaded  : {selected - len(tarballs)}, leaving {len(tarballs)}")
     if selected and not tarballs:
         print("\n🎉 Everything in this range is already uploaded.")
@@ -558,7 +579,10 @@ if args.prefetch:
 
 fetcher  = ThreadPoolExecutor(1)
 uploader = ThreadPoolExecutor(1)
-upload   = None             # (tarball, future) of the upload in progress
+upload   = None             # (batch, future) of the upload in progress
+pending: list[tuple[str, Path]] = []    # (tarball, binpack) waiting for the next commit
+last_commit = time.monotonic()
+MAX_PENDING_BYTES = 4e9     # commit early beyond this, as Kaggle's output disk is only 20 GB
 prefetched = {}             # tarball -> future of its download
 finished = 0
 failures_in_a_row = 0
@@ -566,22 +590,36 @@ timed_out = False
 
 
 def finish_upload():
+    """Wait for the upload in progress. If it failed, its binpacks join the next commit."""
     global upload
     if upload:
-        tarball, future = upload
+        batch, future = upload
         upload = None
         try:
             timings["upload"].append(future.result())
         except Exception as e:
-            failed.append(tarball)
-            print(f"❌ Upload of {tarball} failed, binpack kept in {OUT_DIR}: {e}")
+            pending[:0] = batch
+            print(f"❌ Upload of {len(batch)} binpacks failed, kept in {OUT_DIR}: {e}", flush=True)
+
+
+def commit_pending():
+    global upload, last_commit
+    finish_upload()         # one at a time
+    if pending:
+        batch = pending[:]
+        pending.clear()
+        last_commit = time.monotonic()
+        upload = batch, uploader.submit(hub.upload, [path for _, path in batch])
 
 
 def start_upload(tarball: str, path: Path):
-    global upload
-    if hub:
-        finish_upload()     # one at a time, so binpacks can't pile up on disk
-        upload = tarball, uploader.submit(hub.upload, path)
+    if not hub:
+        return
+    pending.append((tarball, path))
+    if sum(p.stat().st_size for _, p in pending) > MAX_PENDING_BYTES:
+        commit_pending()    # waits for the previous upload, so binpacks can't pile up on disk
+    elif time.monotonic() - last_commit >= args.commit_minutes * 60 and (not upload or upload[1].done()):
+        commit_pending()
 
 
 for i, tarball in enumerate(tarballs):
@@ -653,7 +691,10 @@ for i, tarball in enumerate(tarballs):
 interrupted    = stop_requested
 stop_requested = True
 fetcher.shutdown(wait=True, cancel_futures=True)
-finish_upload()
+if hub:
+    commit_pending()
+    finish_upload()
+    failed += [tarball for tarball, _ in pending]
 
 ###############################################################################
 # Done
